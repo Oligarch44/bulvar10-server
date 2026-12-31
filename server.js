@@ -1,58 +1,54 @@
-// Bulvar10 multiplayer server.  Quraşdırma: npm i ws   İşə salma: node server.js
-const { WebSocketServer } = require('ws');
-const PORT = process.env.PORT || 8080, MAX = 6;
-// HTTP cavabı: brauzerdə ünvanı açanda serverin işlədiyi görünür
-const http = require('http').createServer((q, res) => res.end('Bulvar10 server isleyir'));
-const wss = new WebSocketServer({ server: http, maxPayload: 2048 });
-http.listen(PORT);
-const rooms = new Map(); let nextId = 1;
-const send = (ws, m) => { if (ws.readyState === 1) ws.send(JSON.stringify(m)); };
-const newCode = () => { const A = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; let c;
-  do c = Array.from({ length: 6 }, () => A[require('crypto').randomInt(A.length)]).join(''); while (rooms.has(c)); return c; };
-const roster = r => { const m = { t: 'room', code: r.code, pub: r.pub, host: r.host, started: r.started,
-  players: [...r.p.values()].map(w => ({ id: w.id, name: w.name, car: w.car, ready: w.ready, ping: w.lag })) };
-  r.p.forEach(w => send(w, m)); };
-function leave(ws) {
-  const r = rooms.get(ws.room); if (!r) return; ws.room = null; r.p.delete(ws.id);
-  if (!r.p.size) return rooms.delete(r.code);
-  if (r.host === ws.id) r.host = r.p.keys().next().value;   // host köçürülür
-  r.p.forEach(w => send(w, { t: 'left', id: ws.id })); roster(r);
+// S500 V38 Online serveri.  package.json: npm i ws
+const http = require('http'), { WebSocketServer } = require('ws');
+const srv = http.createServer((q, r) => r.end('ok'));
+const wss = new WebSocketServer({ server: srv, maxPayload: 4096 });
+const rooms = new Map();
+let nextId = 1;
+const send = (w, m) => w.readyState === 1 && w.send(JSON.stringify(m));
+const all = (r, m, skip) => r.players.forEach(p => p !== skip && send(p, m));
+const sync = r => all(r, { t: 'room', code: r.code, pub: r.pub, host: r.host, players: r.players.map(p => p.info) });
+const style = (p, m) => Object.assign(p.info, {
+  car: Number(m.car) || 0, col: Number(m.col) || 0, plate: String(m.plate || '').slice(0, 12) });
+function leave(w) {
+  const r = w.room; if (!r) return;
+  w.room = null;
+  r.players = r.players.filter(p => p !== w);
+  if (!r.players.length) return rooms.delete(r.code);
+  if (r.host === w.info.id) r.host = r.players[0].info.id;
+  all(r, { t: 'left', id: w.info.id }); sync(r);
 }
-function join(ws, r) {
-  if (!r) return send(ws, { t: 'err', msg: 'Otaq tapılmadı' });
-  if (r.started) return send(ws, { t: 'err', msg: 'Yarış artıq başlayıb' });
-  if (r.p.size >= MAX) return send(ws, { t: 'err', msg: 'Otaq doludur (6/6)' });
-  leave(ws); ws.room = r.code; ws.ready = false; r.p.set(ws.id, ws);
-  send(ws, { t: 'joined', id: ws.id }); roster(r);
+function enter(w, r, m) {
+  w.room = r; w.info.name = String(m.name || 'Oyunçu').slice(0, 14); w.info.ready = false; style(w, m);
+  r.players.push(w); send(w, { t: 'joined', id: w.info.id }); sync(r);
 }
-wss.on('connection', ws => {
-  ws.id = nextId++; ws.alive = true; ws.n = 0; ws.lag = 0;
-  ws.on('pong', () => (ws.alive = true));
-  ws.on('message', raw => {
-    if (++ws.n > 60) return;                                 // saniyədə limit
+wss.on('connection', w => {
+  w.info = { id: nextId++, name: '', ready: false, ping: 0 };
+  w.on('message', raw => {
     let m; try { m = JSON.parse(raw); } catch { return; }
-    if (!m || typeof m !== 'object') return;
-    if (m.name !== undefined) ws.name = String(m.name).replace(/[<>&"]/g, '').slice(0, 14) || 'Oyunçu';
-    if (m.car !== undefined) ws.car = m.car | 0;
-    const r = rooms.get(ws.room);
-    switch (m.t) {
-      case 'create': { const code = newCode(), n = { code, pub: !!m.pub, host: ws.id, p: new Map(), started: false };
-        rooms.set(code, n); join(ws, n); break; }
-      case 'join': join(ws, rooms.get(String(m.code || '').toUpperCase())); break;
-      case 'list': send(ws, { t: 'list', rooms: [...rooms.values()].filter(x => x.pub && !x.started && x.p.size < MAX)
-        .slice(0, 20).map(x => ({ code: x.code, n: x.p.size, host: x.p.get(x.host).name })) }); break;
-      case 'ping': ws.lag = m.ms | 0; send(ws, { t: 'pong', at: m.at }); break;
-      case 'ready': if (r) { ws.ready = !!m.v; roster(r); } break;
-      case 'start': if (r && r.host === ws.id && [...r.p.values()].every(w => w.id === ws.id || w.ready)) {
-        r.started = true; r.p.forEach(w => send(w, { t: 'start', len: Math.min(8000, Math.max(2000, m.len | 0)) })); } break;
-      case 'end': if (r && r.started) { r.started = false; r.p.forEach(w => (w.ready = false)); roster(r); } break;
-      case 's': if (r && Array.isArray(m.d) && m.d.length === 8 && m.d.every(Number.isFinite))
-        r.p.forEach(w => { if (w !== ws && w.bufferedAmount < 8192) send(w, { t: 's', id: ws.id, d: m.d }); }); break;
-      case 'leave': leave(ws); break;
-    }
+    if (!m) return;
+    const r = w.room;
+    if (m.t === 'ping') { w.info.ping = Number(m.ms) || 0; send(w, { t: 'pong', at: m.at, now: Date.now() }); if (r) sync(r); }
+    else if (m.t === 'create') {
+      leave(w);
+      let code; do code = Math.random().toString(36).slice(2, 7).toUpperCase(); while (rooms.has(code));
+      const room = { code, pub: !!m.pub, host: w.info.id, players: [] };
+      rooms.set(code, room); enter(w, room, m);
+    } else if (m.t === 'join') {
+      const room = rooms.get(String(m.code).toUpperCase());
+      if (!room || room.players.length >= 6) return send(w, { t: 'err', msg: room ? 'Otaq doludur' : 'Otaq tapılmadı' });
+      if (room !== r) { leave(w); enter(w, room, m); }
+    } else if (m.t === 'list') {
+      send(w, { t: 'list', rooms: [...rooms.values()].filter(x => x.pub && x.players.length < 6)
+        .map(x => ({ code: x.code, n: x.players.length, host: x.players[0].info.name })) });
+    } else if (m.t === 'leave') leave(w);
+    else if (!r) return;
+    else if (m.t === 'ready') { w.info.ready = !!m.v; style(w, m); sync(r); }
+    else if (m.t === 'start' && r.host === w.info.id) {
+      if (r.players.some(p => p !== w && !p.info.ready)) return;
+      all(r, { t: 'start', len: Number(m.len) || 5000, seed: 1 + Math.floor(Math.random() * 1e9), startAt: Date.now() + 5000 });
+    } else if (m.t === 's' && Array.isArray(m.d)) all(r, { t: 's', id: w.info.id, d: m.d }, w);
+    else if (m.t === 'end') { w.info.ready = false; sync(r); }
   });
-  ws.on('close', () => leave(ws)); ws.on('error', () => {});
+  w.on('close', () => leave(w));
 });
-setInterval(() => wss.clients.forEach(w => (w.n = 0)), 1000);
-setInterval(() => wss.clients.forEach(w => { if (!w.alive) return w.terminate(); w.alive = false; w.ping(); }), 15000);
-console.log('Bulvar10 server: ws://0.0.0.0:' + PORT);
+srv.listen(process.env.PORT || 8080);
